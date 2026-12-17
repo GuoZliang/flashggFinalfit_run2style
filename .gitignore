@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.log
+*.root
+!Background/DYshapes/fewz_spline.root
+Background/bin/
+Background/obj/
+Background/lib/
+Background/RootDict*
+outdir_*/
+combine_logger.out
+multidimfit*.root
+*.so
+*.pcm
+*.o
