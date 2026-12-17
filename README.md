@@ -1,10 +1,54 @@
-# Six-category ggH background and Asimov studies
+# flashggFinalFit for Run 2 style H → μμ studies
 
-Experimental extraction of the H → μμ workflow from flashggFinalFit. The scope is
-the combined 13 TeV sample, ggHcat1 through ggHcat6, and a 125 GeV GG2H signal.
-The historical `hgg` object names are part of the workspace interface.
-Use this repository in a separate CMSSW area. No previous scan directory, card,
-fit CSV, packaged signal or fitted background is required.
+This repository contains the analysis source tree and a dedicated
+[Bias_nominal workflow](Combine/Checks/Bias_nominal/README.md). It uses the
+existing flashggFinalFit `hgg` object names. It is experimental. Previous
+run directories, datasets, generated cards and fit outputs are excluded.
+
+**Which entry point should I run?**
+
+For independent fits to 11 categories, see [single-channel tests](#single-channel-tests).
+For the end-to-end ggH bias driver, see [run_all_group.sh](Combine/Checks/Bias_nominal/README.md#combined-driver).
+For the standard ggH plus VBF analysis, see [standard production](#standard-ggh-and-vbf-production).
+
+| Goal | Entry point from this directory | Inputs and outputs |
+|---|---|---|
+| Test A, B21, B334455 or E24 | `bash Combine/Checks/Bias_nominal/prepare_group_files.sh E24` | Six ggH categories only. All fit products go to `$WORK`. |
+| Check expected signal bias | `python3 Combine/Checks/Bias_nominal/asimov.py` | Deterministic pseudo-data, overall or one signal category. |
+| Measure toy bias and coverage | `bash Combine/Checks/Bias_nominal/run_group_bias_local.sh` | Fluctuated pseudo-experiments. For options and HTCondor see [the study guide](Combine/Checks/Bias_nominal/README.md). |
+| Test each conventional category independently | `bash Combine/Checks/Bias_nominal/run_all.sh --prepare-only` | Requires the standard analysis products. Creates a plan under `$WORK/single`. |
+| Run the conventional final-fit chain | `bash run_fits.sh` | Six ggH and five VBF categories. Uses the standard in-tree output layout. |
+
+Both paths start with data, signal MC and DY MC. The standard path uses
+`Tree2WS.sh`, `Signal.sh`, `Background.sh`, `Datacard.sh` and `Combine.sh`.
+The bias path isolates its work products so switching the fitted background
+cannot replace the generating workspace. It uses the same Trees2WS converters,
+signal fits, DYCore, fTest, yield extraction and grouped datacard machinery.
+
+```text
+Input trees
+  +-- Trees2WS (data) ---------------------> fTest --fitForToy ----> truth
+  |                                           +-- shared cores ---> A
+  +-- Background/fitDYshapes + DYCore ------> fTest MC cores ------> B21 / B334455 / E24
+  +-- Trees2WS (signal) --> Signal ---------> packaged signal + Datacard yields
+                                               |
+                 group card template + selected background + signal
+                                               |
+                                   text2workspace.py
+                                      /          \
+                              fit.root         per_cat.root
+                             (overall)      (one active signal)
+                                      \          /
+                           Asimov or random toys, then fit
+```
+
+Each nominal model and the generator have their own pair of workspaces.
+The toy generator fixes the truth index. The nominal fit profiles a shared
+index over the six categories. In a `catN` test, only the signal in N is
+active. All categories still constrain their backgrounds.
+
+## Presets
+
 
 | Build name | Orders in cat1…cat6 | Branches | Floating shape parameters per branch |
 |---|---|---|---|
@@ -23,9 +67,7 @@ values can differ from archived fits.
 
 ## Installation
 
-Use Bash on EL9 with CMS CVMFS. Start in an empty parent directory. Set
-`FINALFIT_URL` to the URL of this repository or the path of a committed local
-clone. The checkout name **flashggFinalFit** is required for SCRAM library names,
+Use Bash on EL9 with CMS CVMFS. Start in an empty parent directory. The checkout name **flashggFinalFit** is required for SCRAM library names,
 includes and the FEWZ input path. Do not build two copies in the same release.
 
 ```bash
@@ -40,7 +82,7 @@ git clone --no-checkout https://github.com/cms-analysis/CombineHarvester.git Com
 git -C CombineHarvester sparse-checkout init --cone
 git -C CombineHarvester sparse-checkout set CombineTools
 git -C CombineHarvester checkout 94017ba5a3a657f7b88669b1a525b19d34ea41a2
-git clone "$FINALFIT_URL" flashggFinalFit
+git clone https://github.com/GuoZliang/flashggFinalfit_run2style.git flashggFinalFit
 scram b -j 4
 eval "$(scram runtime -sh)"
 cd flashggFinalFit
@@ -90,7 +132,28 @@ and the expected yields before substituting other samples. The only bundled
 ROOT file, `Background/DYshapes/fewz_spline.root`, contains the fixed
 `fewz_spline_smear` theory input needed by the spline classes.
 
-## First run
+## First run with six ggH categories
+
+For a single preset, run the following after the setup above. The first
+command builds all its prerequisites. The second runs two fluctuated toys
+with a single generating function. This is a software smoke test.
+
+```bash
+bias=Combine/Checks/Bias_nominal
+bash "$bias/prepare_group_files.sh" E24
+bash "$bias/run_group_bias_local.sh" --model E24 --tag smoke \
+  --target cat2 --truth bwzexp1 --n-toys 2 --split 2
+cat "$WORK/toys/E24/smoke/summary.csv"
+```
+
+The [complete toy procedure](Combine/Checks/Bias_nominal/README.md)
+includes overall and per-category tests, paired seeds, interval recovery,
+split jobs, merging, plots and diagnostics. Inspect each truth separately
+using the mean pull criterion of 0.2. Two toys cannot validate a model.
+
+### Equivalent preparation by stage, followed by an Asimov fit
+
+Skip the preparation steps if the workspaces already exist.
 
 Stop at the first failed command. Inspect the MC status table before using
 the cores for a physics result.
@@ -98,6 +161,7 @@ the cores for a physics result.
 ```bash
 bash prepare.sh data
 bash prepare.sh signal
+bash prepare.sh card
 bash prepare.sh mc
 (cd "$WORK" && python3 "$FINALFIT_ROOT/Combine/check_mc.py")
 bash prepare.sh cores
@@ -109,8 +173,9 @@ python3 Combine/asimov.py fit --model E24 --target overall --truth bwzexp1
 cat "$WORK/fits/E24/overall_bwzexp1.csv"
 ```
 
-The signal step may be skipped if `SIGNAL_DIR` points to an absolute directory
-containing six compatible `CMS-HGG_sigfit_packaged_ggHcatN.root` files.
+To reuse a packaged signal, set `SIGNAL_DIR` to an absolute directory with
+six compatible `CMS-HGG_sigfit_packaged_ggHcatN.root` files. Card generation
+also requires the matching `$WORK/ws_GG2H` signal inputs for yield extraction.
 Unset it to use `$WORK/Signal/outdir_packaged`. The data step writes
 `$WORK/ws/allData_combined.root`. Generation runs once per signal and truth
 configuration and checks all 28 inputs. Reuse them across model comparisons.
@@ -127,7 +192,7 @@ for model in A B21 B334455 E24; do
 done
 ```
 
-A needs data and signal only for building the fit workspace. B and E reuse
+A uses data and the signal card with no fitted MC core input. B and E reuse
 `cores/background.root`. E also reads the original MC for the fractions.
 A different order vector replaces the selected model's products. Archive the
 model directory and its fit results first or use a separate work area. Model
@@ -145,6 +210,70 @@ For A, the order map is passed to fTest. For B and E, inspect `orders.json`
 and `sidebands.csv` in the model directory. Rebuild with the default commands
 to restore the presets before a default scan. Changing only the fit model
 does not require regenerating the truth inputs.
+
+## Standard ggH and VBF production
+
+This separate path requires both `ggH` and `VBF` directories under
+`$ROOT_IO/tuples/split_tuples`. It writes converted workspaces next to
+the trees and fit outputs under the checkout. Use a writable copy of
+inputs and a separate checkout from active runs. The VBF tutorial expects
+five categories and the same three filenames with the corresponding VBF
+tree prefixes. If VBFcat6 is present it is excluded from the cards and tests.
+The DY fitter selects each category from its matching input group even
+when both files contain identically named categories. The standard driver
+uses the default single MC attempt. Check the `fit_status` columns before
+using model parameters. The four alternative presets target ggH only.
+
+```bash
+# Alternative to the six-category preparation, with both input groups
+bash run_fits.sh
+python3 Combine/check_workspaces.py
+```
+
+The check opens the 11 individual, two group and one combined workspace.
+It checks each index name, category list and family count, then switches
+every state to verify the selected PDF in each channel. The reference
+counts are three for ggH and four for VBF. Update the check if changing
+the standard envelope. Inspect `Combine/run_Signifiance_results_*.csv`
+for the expected significances at 125 GeV with unit signal strength.
+
+| Driver | Main scripts and products |
+|---|---|
+| `Background/fitDYshapes.sh` | Weighted ggH and VBF MC into `Background/DYshapes`. |
+| `Tree2WS.sh` | Data and signal conversion to `ws`, `ws_GG2H` and `ws_VBF`. |
+| `Signal.sh` | `RunSignalScripts.py`, `RunPackager.py`, `RunPlotter.py`. |
+| `Background.sh` | Grouped `RunBackgroundScripts.py`, fTest, and `Plots/makeMultipdfPlot.py`. |
+| `Datacard.sh` | Individual cards, group cards and the combined card in `Datacard/`. |
+| `Combine.sh` | Stage the cards and shapes, run `RunText2Workspace.py` and expected significance. |
+| `Combine/RunFits.py`, `CollectFits.py`, `Plots/` | Additional fits, collection and presentation using the appropriate input configs. |
+
+`Background_toy.sh` is the standard-layout generator driver. It uses
+the same output names as `Background.sh`. For a paired bias study use
+`prepare_group_files.sh` to keep both backgrounds separate. The original
+`Combine/models.py` defines Combine physics model options. The background
+presets live in `Combine/Checks/Bias_nominal/background_models.py`.
+`Combine/build.py` and `Combine/asimov.py` forward to the study directory for
+compatibility. Module READMEs include historical Hgg examples. Use the
+commands here for this H → μμ setup.
+
+## Single-channel tests
+
+After `bash run_fits.sh`, keep the same `ROOT_IO` and set `WORK` to a fresh
+absolute directory outside the checkout on a shared filesystem.
+
+```bash
+bias=Combine/Checks/Bias_nominal
+bash "$bias/run_all.sh" --prepare-only --n-toys 1 --split 1
+(cd "$WORK/single" && condor_submit -dry-run jobs.dry condor/submit.sub)
+# Optional local test of the first job in this smoke campaign
+(cd "$WORK/single" && "$FINALFIT_ROOT/$bias/run_bias_condor.sh" 0)
+```
+
+This uses **one channel per fit**. Each of the 11 conventional nominal
+workspaces is tested against four generating families. In contrast,
+`run_all_group.sh --target cat2` retains all six ggH channels and changes
+which signal is injected and measured. See the [batch instructions](Combine/Checks/Bias_nominal/README.md#independent-categories)
+for a full campaign. Do not submit the smoke plan after running a worker locally.
 
 ## How the models are built
 
@@ -208,7 +337,7 @@ PDFs. The wrapper uses the following modes.
   local goodness of fit. Look at the actual workspace members for the
   fixed orders, since the preliminary F-test scan can prefer another order.
 * `--perCatFamilies` keeps a common intermediate list of Pow, Exp and Mod
-  with Chebyshev and Laurent corrections. `Combine/models.py` extracts the
+  with Chebyshev and Laurent corrections. `background_models.py` in Bias_nominal extracts the
   fixed cores from the Chebyshev members. The six intermediate members
   are never the final B or E envelope.
 * `--transfer2OrderMap` sets the category orders for A. `--floatPublicCore`
@@ -270,7 +399,7 @@ parameters per branch. It imposes no extra penalty on the offsets.
 
 ### Sidebands, cards and test statistic
 
-`Combine/sidebands.py` fits each B or E branch jointly in the two sidebands
+`Combine/Checks/Bias_nominal/sidebands.py` fits each B or E branch jointly in the two sidebands
 and retries with Minuit strategy 2 for poor status or covariance. The lowest
 NLL branch initializes the index. Its sideband fraction extrapolates the
 observed sideband count to a full-window starting rate. The final B and E
@@ -281,12 +410,15 @@ A good local p-value alone cannot establish small signal bias.
 
 `Combine/build.py` writes `card.txt`, `fit.root` and `per_cat.root` in each
 model directory using `text2workspace.py`. The card has GG2H and background
-with unit rate entries and workspace normalizations. The six signal MCStat
-lnN factors are 1.008, 1.004, 1.003, 1.002, 1.001 and 1.001 for this sample.
-Update them in `card_text` for a different sample. Cards contain absolute
+with unit rate entries and workspace normalizations. The signal MCStat terms come
+from `Datacard/build_ggH.py`, which invokes `generate_datacards.py`,
+`RunYields.py` and `makeDatacard.py --groupBkgModel` in a temporary working
+directory. Rerun `bash prepare.sh card` after changing signal inputs. The
+bias builder replaces the shape paths in this template and preserves the
+rates and nuisance lines. Cards contain absolute
 paths. Rebuild after moving inputs.
 
-`Combine/SingleCategorySignal.py` sets the signal yield scale to $r$ in the
+`Combine/Checks/Bias_nominal/SingleCategorySignal.py` sets the signal yield scale to $r$ in the
 selected channel and zero in the other five. All six backgrounds remain in
 the simultaneous fit. The build checks every target against every channel.
 It also prints the distinct floating shape counts per branch and tests
@@ -321,13 +453,13 @@ of fluctuated pseudoexperiments.
 
 ## Provenance and limits
 
-Derived from the flashggFinalFit working tree at base commit
+Derived from the [LPC-HH flashggFinalFit](https://github.com/LPC-HH/flashggFinalFit) working tree at base commit
 `84943d761bc276e2d2b3db6820a714d44abcac9d` with local analysis changes.
 The migration check used an existing CMSSW release and its DYCore build.
 On the v3p0 input the four-attempt MC check returned nonzero statuses for
 Exp in cats 1, 3, 4, 5 and Pow in cats 4, 6. A separate ten-attempt run
 still had nonzero statuses for Exp in cats 1, 4 and Pow in cats 4, 6.
-Both corrected DY fits returned zero statuses throughout. The nominal
+Both corrected DY fits returned zero statuses throughout. The ggH bias
 wrapper retains the four-attempt configuration for comparison. Do not treat
 convergence of the subsequent sideband fit as validation of these MC inputs.
 
@@ -336,3 +468,39 @@ cat3 fit against bwzexp1 was stopped after more than six minutes in the
 initial fit. Its cat2 check also reached a 180-second limit.
 A timeout indicates an unresolved test. Inspect the case log
 and rerun with a higher limit or no limit before interpreting the result.
+
+### Integration checks for the restored workflow
+
+* The isolated ggH run rebuilt data, all six packaged signal fits, the
+  grouped card, MC shapes, cores, truth and E24 from split trees. The
+  cat2 / bwzexp1 smoke test produced two usable intervals out of two.
+* A, B21, B334455 and E24 passed workspace and channel checks. B21 and E24
+  generated identical inputs in a two-toy paired check. Two B21 overall
+  splits ran through the batch worker locally and merged successfully.
+* A one-toy B334455 cat2 / bwzexp1 check still had no valid interval
+  after recovery. The A overall / bwzexp1 one-toy check reached a
+  360-second limit. Small smoke samples give no basis for a bias claim.
+* HTCondor accepted a dry run for 1,120 jobs. No production campaign was
+  submitted. The tests used an existing CMSSW environment and DYCore
+  library. A clean installation in a new release remains untested.
+* Standard production started with the v3p0 split trees. After correcting
+  the group selection we reran the MC stage separately before fTest.
+  All four MC tables had 11 distinct categories. With one attempt, Exp
+  returned nonzero statuses in all 11 and Pow in six. Both corrected DY
+  models had status zero in all categories. Do not use these numbers to
+  qualify an MC model.
+* All 14 expected significances matched a separate run reusing packaged
+  signal workspaces at the precision printed by Combine. The group values
+  were 2.37156 (ggH), 1.67860 (VBF) and 2.90567 (combined). ROOT reported
+  duplicate state definitions during shared-index construction. All 14
+  persisted workspaces passed `Combine/check_workspaces.py`.
+* The single-channel plan passed a 440-job dry run. During truth preparation,
+  some double-exponential starts reported singular weight-squared covariance
+  corrections. The retained best starts had status zero in all 11 categories.
+  Check numerical stability separately before interpreting pulls.
+* The one-toy-per-case check with pre-existing conventional nominal cards
+  merged all 44 rows with 42 valid pulls. The two missing intervals were
+  ggHcat4 and ggHcat6 for 2exp_old3. A repeat with newly produced nominal
+  cards reached the worker stage and showed missing intervals as well.
+  The release does not require this second sample to finish. These checks
+  establish workflow execution only.

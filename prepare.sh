@@ -40,6 +40,7 @@ case "${1:-}" in
       test -s "outdir_packaged/CMS-HGG_sigfit_packaged_$cat.root"
     done
     ;;
+  card) python3 "$repo/Datacard/build_ggH.py";;
   mc)
     mkdir -p DYshapes
     "$repo/Background/bin/fitDYshapes" --cats "$cats" --tries 4 --no-plots --outdir DYshapes
@@ -65,6 +66,7 @@ case "${1:-}" in
       --saveMultiPdf "$work/$model/background.root" --outDir "$work/$model/plots" \
       -d "$work/$model/fTest.dat" --isData 1 --year all --catOffset 0 --nBinsPerGeV 4 "${flags[@]}"
     test -s "$model/background.root"
+    if [[ "$model" == A ]]; then printf '[%s]\n' "$orders" > "$model/orders.json"; fi
     ;;
-  *) echo "Usage: bash prepare.sh {data|signal|mc|cores|truth|A [orders]}" >&2; exit 2;;
+  *) echo "Usage: bash prepare.sh {data|signal|card|mc|cores|truth|A [orders]}" >&2; exit 2;;
 esac

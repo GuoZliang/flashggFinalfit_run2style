@@ -6,7 +6,7 @@ import numpy as np
 import ROOT as R
 from scipy.stats import chi2, gamma
 
-from models import CATS, INDEX, stem, cores, b_shapes, e_shapes
+from background_models import CATS, INDEX, stem, cores, b_shapes, e_shapes
 
 X = np.arange(110.125, 150., .25)
 SB = (X < 120.) | (X > 130.)

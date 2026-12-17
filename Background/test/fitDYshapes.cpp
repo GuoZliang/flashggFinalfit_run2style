@@ -2,26 +2,49 @@
 // fitDYshapes.cpp
 //
 // Unified producer of the four per-category DY background shape
-// parameter files stored in DYshapes/:
+// parameter files stored in Background/DYshapes/:
 //
 //   fit_results_2Exp.csv             two exponentials
 //   fit_results_2PowerLaw.csv        two power laws
 //   fit_results_DYCoreMod.csv        DYCore       * Chebyshev(3)
 //   fit_results_DYSplineCoreMod.csv  DYSplineCore * Chebyshev(3)
 //
+// Their column layouts are unchanged, so the readers in
+// DYCore/src/DYCoreParameters.cc keep working as they are.
+//
+// Categories are discovered automatically from the input files:
+//
+//   <ROOT_IO>/tuples/split_tuples/ggH/output_bkg.root
+//       trees ggh_bkg_ggHcatN  -> CSV rows named ggHcatN
+//   <ROOT_IO>/tuples/split_tuples/VBF/output_bkg.root
+//       trees vbf_bkg_VBFcatN  -> CSV rows named VBFcatN
+//
+// so ggH and VBF parameters live in the SAME four CSV files,
+// one row per category.
+//
+// Export ROOT_IO before running.
+//
 // Common settings (same for every model and every category):
 //   fit range   110 - 150 GeV
 //   binning     160 bins
 //   input       weighted MC, branches CMS_hgg_mass / weight
 //
+// VBF categories have very low MC statistics, so isolated bins
+// can fluctuate far above the smooth falling spectrum.  For VBF
+// categories only, the content of the leftmost bin is taken as
+// reference and every bin above 3 x that value is replaced by a
+// linear interpolation of its neighbouring bins before fitting
+// (see cleanVBFSpectrum).  The threshold can be changed with
+// --vbf-maxratio and the treatment disabled with --no-vbf-clean.
+//
 // Usage (run from flashggFinalFit/Background):
 //
-//   ./bin/fitDYshapes [--ggH <file>]
+//   ./bin/fitDYshapes [--ggH <file>] [--vbf <file>]
 //                     [--cats a,b,c] [--outdir <dir>] [--tries <n>]
 //                     [--no-plots] [--logy]
 //
 // Categories:
-//   by default every tree "<prefix>ggHcatN" found
+//   by default every tree "<prefix>ggHcatN" / "<prefix>VBFcatN" found
 //   in the input files is fitted;  --cats restricts (and orders) the list.
 //
 // Defaults:
@@ -92,6 +115,11 @@ static int gMaxFitTries = 1;
 // axis can be switched on with --logy.
 static bool gLogY = false;
 
+// VBF outlier treatment: every VBF bin whose content exceeds
+// gVBFOutlierRatio times the content of the leftmost bin is
+// replaced by an interpolation of its neighbours.  A value <= 0
+// disables the treatment (--no-vbf-clean).
+static double gVBFOutlierRatio = 3.0;
 
 // ============================================================
 // Fit results
@@ -152,7 +180,7 @@ struct CategoryArtifacts {
 // Small helpers
 // ============================================================
 
-// trailing integer of a string, e.g. "ggHcat3" -> 3 ; -1 if none
+// trailing integer of a string, e.g. "VBFcat3" -> 3 ; -1 if none
 static int trailingNumber(const std::string &s) {
     std::size_t i = s.size();
     while (i > 0 && std::isdigit(static_cast<unsigned char>(s[i - 1])))
@@ -252,6 +280,172 @@ static TH1D *buildHistogram(TFile *fin, const std::string &treeName,
     }
 
     return h;
+}
+
+// ============================================================
+// VBF spectrum cleaning
+//
+// The VBF categories have very low MC statistics: individual bins
+// can fluctuate far above the smooth falling spectrum and then
+// dominate (and bias) the fit.  The strategy, applied to VBF
+// categories only, is:
+//
+//   * take the content of the leftmost bin of the fit range as
+//     the reference value,
+//   * a bin whose content exceeds ratio * reference (default
+//     ratio = 3) is treated as an outlier,
+//   * an outlier is replaced by a linear interpolation between
+//     the closest non-outlier bins on its left and right.  A
+//     RooDataHist cannot easily drop individual bins, so the bin
+//     is kept in the fit but with a value consistent with its
+//     neighbours.
+//
+// The bin errors are interpolated in the same way, which avoids
+// giving the replaced bins an artificially small error.
+// ============================================================
+
+struct VBFCleanInfo {
+    int referenceBin = -1;
+    double referenceValue = 0.0;
+    int nReplaced = 0;
+};
+
+static bool isVBFCategory(const std::string &cat) {
+    return cat.compare(0, 3, "VBF") == 0;
+}
+
+static VBFCleanInfo cleanVBFSpectrum(TH1D *h, double ratio) {
+    VBFCleanInfo info;
+
+    if (!h || ratio <= 0.0)
+        return info;
+
+    const int nb = h->GetNbinsX();
+    if (nb < 3)
+        return info;
+
+    // ---- reference value: the leftmost bin of the fit range ----
+    int refBin = 1;
+    if (!TMath::Finite(h->GetBinContent(refBin)) ||
+        h->GetBinContent(refBin) <= 0.0) {
+
+        refBin = -1;
+        for (int i = 1; i <= nb; ++i) {
+            const double v = h->GetBinContent(i);
+            if (TMath::Finite(v) && v > 0.0) {
+                refBin = i;
+                break;
+            }
+        }
+
+        if (refBin < 0) {
+            std::cout << "  [VBF clean] no positive bin, nothing to do"
+                      << std::endl;
+            return info;
+        }
+
+        std::cout << "  [VBF clean] leftmost bin is not positive, using bin "
+                  << refBin << " as reference" << std::endl;
+    }
+
+    const double ref = h->GetBinContent(refBin);
+    const double threshold = ratio * ref;
+
+    info.referenceBin = refBin;
+    info.referenceValue = ref;
+
+    // ---- flag the outliers (1-based bin indices) ----
+    std::vector<char> flagged(nb + 2, 0);
+    int nFlagged = 0;
+
+    for (int i = 1; i <= nb; ++i) {
+        const double v = h->GetBinContent(i);
+        if (TMath::Finite(v) && v > threshold) {
+            flagged[i] = 1;
+            ++nFlagged;
+        }
+    }
+
+    std::cout << "  [VBF clean] reference = bin " << refBin << " ("
+              << h->GetXaxis()->GetBinCenter(refBin) << " GeV) = " << ref
+              << " , threshold = " << ratio << " x " << ref << " = "
+              << threshold << " , flagged bins = " << nFlagged << std::endl;
+
+    if (nFlagged == 0)
+        return info;
+
+    // snapshot the original contents/errors, so that replacing one
+    // bin does not influence the interpolation of the next one
+    std::vector<double> val(nb + 2), err(nb + 2);
+    for (int i = 1; i <= nb; ++i) {
+        val[i] = h->GetBinContent(i);
+        err[i] = h->GetBinError(i);
+    }
+
+    const TAxis *ax = h->GetXaxis();
+
+    for (int i = 1; i <= nb; ++i) {
+
+        if (!flagged[i])
+            continue;
+
+        // closest non-flagged bins on either side
+        int left = i - 1;
+        while (left >= 1 && flagged[left])
+            --left;
+
+        int right = i + 1;
+        while (right <= nb && flagged[right])
+            ++right;
+
+        double newVal = 0.0;
+        double newErr = 0.0;
+
+        if (left >= 1 && right <= nb) {
+            const double xl = ax->GetBinCenter(left);
+            const double xm = ax->GetBinCenter(i);
+            const double xr = ax->GetBinCenter(right);
+            const double w = (xr > xl) ? (xm - xl) / (xr - xl) : 0.5;
+            newVal = (1.0 - w) * val[left] + w * val[right];
+            newErr = (1.0 - w) * err[left] + w * err[right];
+        } else if (left >= 1) {
+            newVal = val[left];
+            newErr = err[left];
+        } else if (right <= nb) {
+            newVal = val[right];
+            newErr = err[right];
+        } else {
+            continue;
+        }
+
+        if (!TMath::Finite(newVal) || newVal <= 0.0) {
+            newVal = (left >= 1 && right <= nb)
+                         ? std::min(val[left], val[right])
+                         : (left >= 1 ? val[left] : val[right]);
+        }
+
+        // a non-positive interpolation would create a negative
+        // expectation: leave the bin untouched in that case
+        if (!TMath::Finite(newVal) || newVal <= 0.0)
+            continue;
+
+        if (!TMath::Finite(newErr) || newErr <= 0.0)
+            newErr = std::sqrt(newVal);
+
+        h->SetBinContent(i, newVal);
+        h->SetBinError(i, newErr);
+
+        ++info.nReplaced;
+
+        std::cout << "  [VBF clean] bin " << i << " ("
+                  << ax->GetBinCenter(i) << " GeV) : " << val[i] << " -> "
+                  << newVal << "  (interpolated)" << std::endl;
+    }
+
+    std::cout << "  [VBF clean] replaced " << info.nReplaced << " of "
+              << nFlagged << " flagged bin(s) for the fit" << std::endl;
+
+    return info;
 }
 
 // ============================================================
@@ -761,6 +955,12 @@ static void processCategory(TFile *fin, const std::string &treeName,
         return;
     }
 
+    // VBF only: replace isolated high bins so that they do not
+    // bias the fit (the histogram is still the one entering the
+    // RooDataHist, hence the fit and the validation plots see
+    // the interpolated values)
+    if (isVBFCategory(cat) && gVBFOutlierRatio > 0.0)
+        cleanVBFSpectrum(h, gVBFOutlierRatio);
 
     CategoryArtifacts art;
     art.cat = cat;
@@ -891,8 +1091,11 @@ static void printUsage(const char *exe) {
         << "  --ggH   <file>   ggH MC background file\n"
         << "                   default: "
            "$ROOT_IO/tuples/split_tuples/ggH/output_bkg.root\n"
+        << "  --vbf   <file>   VBF MC background file\n"
+        << "                   default: "
+           "$ROOT_IO/tuples/split_tuples/VBF/output_bkg.root\n"
         << "  --cats  <list>   comma separated categories to fit, e.g.\n"
-        << "                   ggHcat1,ggHcat3\n"
+        << "                   ggHcat1,ggHcat3,VBFcat2\n"
         << "                   default: every category found in the input "
            "files\n"
         << "  --outdir <dir>   output directory (default: DYshapes)\n"
@@ -902,6 +1105,11 @@ static void printUsage(const char *exe) {
         << "  --no-plots       skip the validation plots\n"
         << "  --logy           logarithmic y axis for the validation plots\n"
         << "                   (default: linear)\n"
+        << "  --vbf-maxratio <r>\n"
+        << "                   VBF only: bins above r x (leftmost bin) are\n"
+        << "                   replaced by an interpolation of their\n"
+        << "                   neighbours before the fit (default: 3)\n"
+        << "  --no-vbf-clean   disable the VBF outlier treatment\n"
         << "  -h, --help       this message\n"
         << "\n"
         << "Export ROOT_IO before running.\n"
@@ -934,6 +1142,7 @@ int main(int argc, char *argv[]) {
     }
 
     std::string ggHFile = rootIo + "/tuples/split_tuples/ggH/output_bkg.root";
+    std::string vbfFile = rootIo + "/tuples/split_tuples/VBF/output_bkg.root";
     std::string outDir = "DYshapes";
     std::string catsArg = "";
 
@@ -945,6 +1154,8 @@ int main(int argc, char *argv[]) {
 
         if (arg == "--ggH" && i + 1 < argc) {
             ggHFile = argv[++i];
+        } else if (arg == "--vbf" && i + 1 < argc) {
+            vbfFile = argv[++i];
         } else if (arg == "--outdir" && i + 1 < argc) {
             outDir = argv[++i];
         } else if (arg == "--cats" && i + 1 < argc) {
@@ -955,6 +1166,12 @@ int main(int argc, char *argv[]) {
                 gMaxFitTries = 1;
         } else if (arg == "--no-plots") {
             doPlots = false;
+        } else if (arg == "--vbf-maxratio" && i + 1 < argc) {
+            gVBFOutlierRatio = std::atof(argv[++i]);
+            if (gVBFOutlierRatio < 0.0)
+                gVBFOutlierRatio = 0.0;
+        } else if (arg == "--no-vbf-clean") {
+            gVBFOutlierRatio = 0.0;
         } else if (arg == "--logy") {
             gLogY = true;
         } else if (arg == "--liny") {
@@ -997,6 +1214,7 @@ int main(int argc, char *argv[]) {
     std::cout << " Fitting per-category DY background shapes" << std::endl;
     std::cout << " ROOT_IO    : " << rootIo << std::endl;
     std::cout << " ggH input  : " << ggHFile << std::endl;
+    std::cout << " VBF input  : " << vbfFile << std::endl;
     std::cout << " Output dir : " << outDir << std::endl;
     std::cout << " Categories : "
               << (catsArg.empty() ? std::string("auto (from the input files)")
@@ -1004,6 +1222,12 @@ int main(int argc, char *argv[]) {
               << std::endl;
     std::cout << " Fit range  : " << xmin << " - " << xmax << " GeV , " << nBins
               << " bins" << std::endl;
+    std::cout << " VBF clean  : "
+              << (gVBFOutlierRatio > 0.0
+                      ? Form("bins > %g x leftmost replaced by interpolation",
+                             gVBFOutlierRatio)
+                      : std::string("disabled"))
+              << std::endl;
     std::cout << "===================================================="
               << std::endl;
 
@@ -1015,7 +1239,7 @@ int main(int argc, char *argv[]) {
 
     const std::vector<Input> inputs = {
         {"ggH", ggHFile, "ggh_bkg_"},
-
+        {"VBF", vbfFile, "vbf_bkg_"},
     };
 
     std::vector<CategoryArtifacts> artifacts;
@@ -1032,6 +1256,10 @@ int main(int argc, char *argv[]) {
     files.reserve(inputs.size());
 
     for (const Input &in : inputs) {
+        if (!catsArg.empty() && catsArg.find(in.label + "cat") == std::string::npos) {
+            files.push_back(nullptr);
+            continue;
+        }
 
         TFile *fin = TFile::Open(in.file.c_str());
 
@@ -1068,6 +1296,8 @@ int main(int argc, char *argv[]) {
             }
 
             for (const std::string &cat : cats) {
+                // Both files may contain both sets of category names.
+                if (cat.rfind(inputs[i].label + "cat", 0) != 0) continue;
                 workList.push_back(std::make_pair(static_cast<int>(i), cat));
             }
         }
@@ -1094,6 +1324,7 @@ int main(int argc, char *argv[]) {
             for (std::size_t i = 0; i < inputs.size(); ++i) {
                 if (!files[i])
                     continue;
+                if (cat.rfind(inputs[i].label + "cat", 0) != 0) continue;
                 if (files[i]->Get((inputs[i].treePrefix + cat).c_str())) {
                     found = static_cast<int>(i);
                     break;
@@ -1101,6 +1332,7 @@ int main(int argc, char *argv[]) {
             }
 
             if (found < 0) {
+                ++nMissing;
                 std::cerr << "WARNING: no tree for category '" << cat
                           << "' in any input file, skipping" << std::endl;
                 continue;
